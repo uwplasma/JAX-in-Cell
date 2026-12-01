@@ -54,7 +54,7 @@ jobs:
           jax-${{ runner.os }}-py${{ matrix.python-version }}-
     - name: Set up Python
       if: env.LANE != 'skip'
-      uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
+      uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
       with:
         python-version: ${{ matrix.python-version }}
         enable-cache: false
