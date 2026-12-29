@@ -20,7 +20,7 @@ from ._core import (PARITY, PARK, E_x_from_rho, accelerated, apply_particle_bc, 
                     current_from_continuity, curl_B, curl_E, deposit, gather, gather_xyz, half_step_fields, smooth,
                     landau_lifshitz, orbit_field_average, to_centres, to_faces, wall_faces_E, with_ghosts,
                     wrap_positions)
-from ._sources import check_sources, crossing_flux, inject, sample_crossing, volume_inject
+from ._sources import _volume_inject, check_sources, crossing_flux, inject, sample_crossing
 
 
 def _enable_double_precision(environ):
@@ -635,14 +635,14 @@ class Simulation:
     @staticmethod
     def _split_step_key(key):
         """The keys of one step: the key carried to the next step, the collisions', the
-        thermal wall's and the sources'. Every key is split once and then either split
-        again or drawn from, never both, and there is no ``fold_in``: in JAX's threefry keys
-        ``fold_in(k, 1)`` is ``split(k)[1]``, and ``split(k, 2)[i]`` is ``split(k, 5)[i]``,
-        so keys derived from one parent in two ways coincide and two consumers draw
-        the same numbers. That same identity makes the first three keys here independent
-        of whether the fourth is asked for, so adding sources left every other stream
-        where it was."""
-        return random.split(key, 4)
+        thermal wall's, the reservoir sources' and the volume births'. Every key is split once
+        and then either split again or drawn from, never both, and there is no ``fold_in``: in
+        JAX's threefry keys ``fold_in(k, 1)`` is ``split(k)[1]``, and ``split(k, 2)[i]`` is
+        ``split(k, 5)[i]``, so keys derived from one parent in two ways coincide and two
+        consumers draw the same numbers. That same identity makes the first four keys here
+        independent of whether the fifth is asked for, so adding volume-birth draws leaves
+        every other stream where it was."""
+        return random.split(key, 5)
 
     def _gamma(self, u):
         """The Lorentz factor of the carried ``u``, ``(N, 1)``, and one in a Newtonian run."""
@@ -959,19 +959,23 @@ class Simulation:
             work = work.replace(prescribed_work=work.prescribed_work.at[i].add(added))
         return work
 
-    def _volume_births(self, st):
+    def _volume_births(self, st, key=None):
         """Prescribed pulses at the integer step start, with their Gauss projection work."""
         d, (_, q) = self.domain, self.per_particle
         box = (d.length, d.length_y, d.length_z)
+        if key is None:
+            key = self._split_step_key(st.key)[4]
         for i, (sp, block) in enumerate(zip(self.species, self.blocks)):
             if sp.source is None or sp.source.model != "volume":
                 continue
+            key, k = random.split(key)
 
-            def emit(st, i=i, sp=sp, block=block):
+            def emit(st, i=i, sp=sp, block=block, k=k):
                 x = (wrap_positions(st.x - .5 * d.dt * st.u, st.w, box, d.particle_bc, d.dx)
                      if st.x_phase == "half" else st.x)
-                x, u, w, qm, weight, spill = volume_inject(sp.source, block, x, st.u, st.w, st.qm,
-                                                           sp.charge_si / sp.mass, d.dt, d.length, d.dx)
+                x, u, w, qm, weight, velocity, spill = _volume_inject(
+                    sp.source, block, x, st.u, st.w, st.qm,
+                    sp.charge_si / sp.mass, d.dt, d.length, d.dx, key=k)
                 sigma = self._surface_charge(st.wall, x, w)
                 rho = self._smooth(deposit(x[:, 0], q * w, d.grid[0], d.dx, d.cells, d.particle_bc,
                                            self.solver.shape_order))
@@ -979,9 +983,9 @@ class Simulation:
                                   self._electrode_field(st.wall, self._electrode_overlap(sigma, st.wall)))
                 work = .5 * epsilon_0 * d.dx * jnp.sum((Ex - st.E[:, 0]) * (Ex + st.E[:, 0]))
                 total = weight * sp.source.emit
-                velocity = jnp.asarray(sp.source.drift)
-                budget = jnp.r_[total, total * .5 * sp.mass * jnp.sum(velocity ** 2),
-                                total * sp.mass * velocity, work]
+                kinetic = weight * .5 * sp.mass * jnp.sum(velocity ** 2)
+                momentum = weight * sp.mass * jnp.sum(velocity, axis=0)
+                budget = jnp.r_[total, kinetic, momentum, work]
                 wall = st.wall.replace(birth_budget=st.wall.birth_budget.at[i].add(budget),
                                        overflow=jnp.maximum(st.wall.overflow, spill))
                 if st.x_phase == "half":
@@ -990,9 +994,14 @@ class Simulation:
                                   E=st.E.at[:, 0].set(Ex), wall=wall)
 
             st = lax.cond((st.steps % sp.source.every == 0) & (sp.source.rate > 0), emit, lambda st: st, st)
+            vth = jnp.asarray(sp.source.vth)
+            amp = jnp.asarray(sp.source.profile_amplitude)
             valid = (jnp.isfinite(sp.source.rate) & (sp.source.rate >= 0)
                      & jnp.all(jnp.isfinite(jnp.asarray(sp.source.drift)))
-                     & jnp.all(jnp.asarray(sp.source.vth) == 0))
+                     & jnp.all(jnp.isfinite(vth) & (vth >= 0))
+                     & jnp.isfinite(amp) & (jnp.abs(amp) <= 1.0))
+            if sp.source.profile == "uniform":
+                valid = valid & (amp == 0.0)
             st = st.replace(E=jnp.where(valid, st.E, jnp.nan))
         return st
 
@@ -1617,9 +1626,9 @@ class Simulation:
         d, dt, dx, L = self.domain, self.domain.dt, self.domain.dx, self.domain.length
         box = (L, d.length_y, d.length_z)
         m, q = extra
-        key, k_collide, k_wall, k_source = self._split_step_key(st.key)
+        key, k_collide, k_wall, k_source, k_volume = self._split_step_key(st.key)
         if st.wall.birth_budget is not None:
-            st = self._volume_births(st)
+            st = self._volume_births(st, k_volume)
         work = st.work
         walls = d.particle_bc != (0, 0)
         if walls:
@@ -1770,7 +1779,7 @@ class Simulation:
 
         # one thermal-wall key per sub-step, the same in every Picard iteration, so that
         # the wall re-emits a particle identically each time the orbit is recomputed
-        key, k_collide, k_wall, _ = self._split_step_key(key)
+        key, k_collide, k_wall, _, _ = self._split_step_key(key)
         keys = random.split(k_wall, n_sub)
 
         def deposit_x(positions, amounts):

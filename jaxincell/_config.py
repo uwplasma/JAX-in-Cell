@@ -152,7 +152,7 @@ def _boundary_codes(value, name):
     return tuple(int(c) for c in codes)
 
 
-@pytree_dataclass(static=("side", "emit", "model", "every"))
+@pytree_dataclass(static=("side", "emit", "model", "every", "profile"))
 class Source:
     """A reservoir through one wall, or prescribed volume production when ``rate``
     is supplied. The reservoir supplies a flux independently of what leaves.
@@ -166,10 +166,12 @@ class Source:
 
     Args:
         density: Reservoir number density :math:`n_{\\rm in}`, :math:`\\mathrm{m^{-3}}`.
-        vth: Thermal speed per component of the reservoir, :math:`\\sqrt{2k_BT/m}`, m/s,
-            given as :class:`Species` takes it. All three components are used: the normal
-            one sets the crossing distribution and the two tangential ones are drawn from
-            their own Maxwellians. Zero makes a cold beam.
+        vth: Thermal speed per component, :math:`\\sqrt{2k_BT/m}`, m/s, given as
+            :class:`Species` takes it (each component has standard deviation
+            :math:`\\sigma = v_{th}/\\sqrt{2}`). For a wall reservoir, the normal component
+            sets the crossing distribution and the two tangential ones are drawn from
+            their own Maxwellians, with zero making a cold beam. For a volume source,
+            every component adds an independent Gaussian spread around ``drift``.
         drift: Drift velocity of the reservoir, m/s. The tangential components ride along
             unchanged; the normal one is the drift of the reservoir towards or away from
             the plane, and its **sign** is physical -- a reservoir drifting away still sends
@@ -217,9 +219,18 @@ class Source:
             particle lands.
         rate: SI volume production rate, :math:`\\mathrm{m^{-3}s^{-1}}`, selecting
             ``model='volume'``. It emits quiet x sites with y=z=0 at the start
-            of steps 0, ``every``, ... with prescribed three-component ``drift``;
-            each pulse supplies ``rate * length * every * dt`` per unit area.
-            ``density``, ``side`` and the reservoir distributions do not apply.
+            of steps 0, ``every``, ... with velocities drawn around ``drift`` at
+            thermal speed ``vth``. Each pulse supplies ``rate * length * every * dt``
+            per unit area. ``density``, ``side`` and the reservoir distributions do not apply.
+        profile: Spatial density profile for ``model='volume'``: ``"uniform"`` (default,
+            constant density on :math:`[-L/2, L/2]`), ``"cosine"`` (full-domain symmetric
+            profile :math:`1 + a\\cos(2\\pi x / L)` peaked at :math:`x = 0`), or
+            ``"cosine_half"`` (half-domain profile :math:`1 + a\\cos(\\pi (x + L/2) / L)`
+            peaked at the left symmetry plane :math:`x = -L/2` and lowest at
+            :math:`x = +L/2`). Static, since it selects the quantile branch.
+        profile_amplitude: Cosine modulation amplitude :math:`a \\in [-1, 1]` for
+            ``profile="cosine"`` or ``"cosine_half"``. Must be zero for
+            ``profile="uniform"``.
     """
     density: float = 0.0
     vth: tuple = (0.0, 0.0, 0.0)
@@ -231,6 +242,8 @@ class Source:
     samples: object = None
     every: int = 1
     rate: object = None
+    profile: str = "uniform"
+    profile_amplitude: float = 0.0
 
     def __post_init__(self):
         if _template(self):
@@ -238,6 +251,7 @@ class Source:
         object.__setattr__(self, "density", _float(self.density))
         object.__setattr__(self, "min_weight", _float(self.min_weight))
         object.__setattr__(self, "rate", _float(self.rate))
+        object.__setattr__(self, "profile_amplitude", _float(self.profile_amplitude))
         for name in ("vth", "drift"):
             object.__setattr__(self, name, _components(getattr(self, name), name))
         _require(self.side in ("left", "right"), f"side is 'left' or 'right', not {self.side!r}")
@@ -269,16 +283,30 @@ class Source:
         _require((self.model == "sampled") == (self.samples is not None),
                  "model='sampled' is the one that draws from samples, and the one that needs them: "
                  f"model is {self.model!r} and samples are {'given' if self.samples is not None else 'not'}")
+        _require(self.profile in ("uniform", "cosine", "cosine_half"),
+                 f"profile is 'uniform', 'cosine' or 'cosine_half', not {self.profile!r}")
         inward = 1.0 if self.side == "left" else -1.0
         if self.model == "volume":
             _require(jax.numpy.ndim(self.rate) == 0, "a volume rate must be a scalar")
             _require(not _plain(self.rate) or (np.isfinite(self.rate) and self.rate >= 0),
                      "a volume rate must be finite and nonnegative")
-            _require((not all(_plain(u) for u in self.vth) or all(u == 0 for u in self.vth))
-                     and self.samples is None,
-                     "a volume Source uses prescribed drift, not vth or samples")
-            _require(not all(_plain(u) for u in self.drift) or all(np.isfinite(u) for u in self.drift),
+            _require(self.samples is None, "a volume Source does not take samples")
+            _require(all(not _plain(u) or (np.isfinite(u) and u >= 0) for u in self.vth),
+                     "a volume Source vth must be finite and nonnegative")
+            _require(all(not _plain(u) or np.isfinite(u) for u in self.drift),
                      "a prescribed volume velocity must be finite")
+            _require(jax.numpy.ndim(self.profile_amplitude) == 0,
+                     "a volume profile_amplitude must be a scalar")
+            _require(not _plain(self.profile_amplitude)
+                     or (np.isfinite(self.profile_amplitude) and -1.0 <= self.profile_amplitude <= 1.0),
+                     "a volume profile_amplitude must be finite and lie in [-1, 1]")
+            _require(self.profile != "uniform" or not _plain(self.profile_amplitude)
+                     or self.profile_amplitude == 0.0,
+                     "profile_amplitude requires profile='cosine' or 'cosine_half'")
+        else:
+            _require(self.profile == "uniform"
+                     and (not _plain(self.profile_amplitude) or self.profile_amplitude == 0.0),
+                     "profile and profile_amplitude apply only to volume sources")
         if self.model == "beam" and _plain(self.drift[0]):
             _require(inward * self.drift[0] > 0,
                      f"a cold beam entering through the {self.side} wall needs a normal drift towards the box, "

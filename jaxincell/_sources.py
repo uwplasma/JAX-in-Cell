@@ -37,9 +37,12 @@ function of the reservoir's density and temperature. A count that changed with
 the flux would not be: a particle number is an integer, and
 :math:`\\lfloor\\Gamma\\Delta t/w\\rfloor` has derivative zero almost everywhere.
 """
+import functools
+
 import jax
 import jax.numpy as jnp
 from jax import lax, random
+from ._config import _plain
 from ._core import PARK
 
 __all__ = ["crossing_flux", "sample_crossing", "inject", "volume_inject", "check_sources"]
@@ -263,23 +266,88 @@ def inject(key, source, block, x, v, w, qm, charge_over_mass, dt, length, field,
             qm.at[slots].set(charge_over_mass), weight, velocity, overflow)
 
 
-def volume_inject(source, block, x, u, w, qm, charge_over_mass, dt, length, dx):
-    """One integer-time pulse; dead slots acquire real weight and prescribed velocity.
+@functools.partial(jax.custom_jvp, nondiff_argnums=(2, 3))
+def _cosine_quantile(q, amplitude, wavenumber, sign):
+    """Root :math:`u \\in [0, 1]` of :math:`u + (s a / k) \\sin(k u) = q`.
 
-    The whole cadence weight is supplied even for a final incomplete window, so a
-    short run is a prefix of a longer run. Capacity is fixed; overflow is explicit.
+    The density is :math:`1 + s a \\cos(k u) \\ge 0` for :math:`|a| \\le 1`:
+
+    * ``wavenumber = 2*pi, sign = -1``: full-domain cosine :math:`1 + a\\cos(2\\pi x/L)` on :math:`[-L/2, L/2]`.
+    * ``wavenumber = pi,   sign = +1``: half-domain cosine :math:`1 + a\\cos(\\pi(x+L/2)/L)` on :math:`[-L/2, L/2]`.
     """
+    a = jnp.clip(amplitude, -1.0, 1.0)
+    lo = jnp.zeros_like(q + 0.0 * a)
+    hi = jnp.ones_like(lo)
+
+    def halve(bounds, _):
+        lo, hi = bounds
+        mid = 0.5 * (lo + hi)
+        low = (mid + (sign * a / wavenumber) * jnp.sin(wavenumber * mid)) < q
+        return (jnp.where(low, mid, lo), jnp.where(low, hi, mid)), None
+
+    (lo, hi), _ = lax.scan(halve, (lo, hi), None, length=_BISECTIONS)
+    return 0.5 * (lo + hi)
+
+
+@_cosine_quantile.defjvp
+def _cosine_quantile_jvp(wavenumber, sign, primals, tangents):
+    q, amplitude = primals
+    dq, da = tangents
+    u = _cosine_quantile(q, amplitude, wavenumber, sign)
+    density = 1.0 + sign * amplitude * jnp.cos(wavenumber * u)
+    f_a = (sign / wavenumber) * jnp.sin(wavenumber * u)
+    safe = jnp.where(density > 0.0, density, 1.0)
+    return u, jnp.where(density > 0.0, (dq - f_a * da) / safe, 0.0)
+
+
+def _volume_positions(source, length):
+    """Quiet x sites in :math:`[-L/2, L/2]` matching the source spatial profile."""
+    if source.profile == "uniform":
+        return -length / 2 + (jnp.arange(source.emit) + .5) * length / source.emit
+    q = (jnp.arange(source.emit) + .5) / source.emit
+    if source.profile == "cosine":
+        u = _cosine_quantile(q, source.profile_amplitude, 2.0 * jnp.pi, -1.0)
+    else:
+        u = _cosine_quantile(q, source.profile_amplitude, jnp.pi, 1.0)
+    return -length / 2 + u * length
+
+
+def _volume_inject(source, block, x, u, w, qm, charge_over_mass, dt, length, dx, key=None):
+    """Internal helper returning emitted velocities alongside the updated particle arrays."""
     start, n = block
     slots = start + lax.top_k(-lax.dynamic_slice(w, (start,), (n,)), source.emit)[1]
     spill = jnp.max(w[slots])
     weight = source.rate * length * dt * source.every / source.emit
+    sites = _volume_positions(source, length)
     position = jnp.zeros((source.emit, 3)).at[:, 0].set(
-        -length / 2 + (jnp.arange(source.emit) + .5) * length / source.emit)
-    position = position.at[:, 0].set(jnp.where(weight > 0, position[:, 0], -length / 2 - PARK * dx))
-    velocity = jnp.broadcast_to(jnp.asarray(source.drift), position.shape)
-    return (x.at[slots].set(position), u.at[slots].set(jnp.where(weight > 0, velocity, 0.0)),
+        jnp.where(weight > 0, sites, -length / 2 - PARK * dx))
+    drift = jnp.asarray(source.drift)
+    if key is None:
+        if any(_plain(v) and v != 0 for v in source.vth):
+            raise ValueError("volume_inject needs a PRNG key when vth is non-zero")
+        cold = jnp.all(jnp.asarray(source.vth) == 0)
+        velocity = jnp.where(cold, jnp.broadcast_to(drift, position.shape), jnp.nan)
+    elif all(_plain(v) and v == 0 for v in source.vth):
+        velocity = jnp.broadcast_to(drift, position.shape)
+    else:
+        velocity = drift + source.sigma * random.normal(key, position.shape)
+    emitted_u = jnp.where(weight > 0, velocity, 0.0)
+    return (x.at[slots].set(position), u.at[slots].set(emitted_u),
             w.at[slots].set(weight), qm.at[slots].set(jnp.where(weight > 0, charge_over_mass, 0.0)),
-            weight, spill)
+            weight, emitted_u, spill)
+
+
+def volume_inject(source, block, x, u, w, qm, charge_over_mass, dt, length, dx, key=None):
+    """One integer-time pulse; dead slots acquire real weight, profiled positions and velocities.
+
+    The whole cadence weight is supplied even for a final incomplete window, so a
+    short run is a prefix of a longer run. Capacity is fixed; overflow is explicit.
+    When ``source.vth`` is zero and ``source.profile == "uniform"``, ``key`` is unused
+    and emitted positions and velocities match the cold uniform pulse bit-for-bit.
+    """
+    x, u, w, qm, weight, _, spill = _volume_inject(
+        source, block, x, u, w, qm, charge_over_mass, dt, length, dx, key=key)
+    return x, u, w, qm, weight, spill
 
 
 def check_sources(species, solver, domain):

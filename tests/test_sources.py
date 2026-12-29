@@ -10,10 +10,11 @@ import pytest
 from jax import random
 
 from jaxincell import (Domain, Impacts, Simulation, Solver, Source, Species, bohm_edge, charge_balance,
+                       energy_balance,
                        epsilon_0, gauss_residual, mass_electron, potential, elementary_charge as e_charge,
                        speed_of_light as c)
 from jaxincell._core import apply_particle_bc, boris, deposit
-from jaxincell._sources import _flux_cdf, _flux_quantile, crossing_flux, inject, sample_crossing
+from jaxincell._sources import _flux_cdf, _flux_quantile, crossing_flux, inject, sample_crossing, volume_inject
 from jaxincell.sheath import densities, floating_potential, hobbs_wesson, source_density
 
 SIGMA = np.sqrt(1.0 * e_charge / mass_electron)          # electron spread at T_e = 1 eV
@@ -1552,8 +1553,17 @@ def test_volume_capacity_and_unsupported_models_fail_explicitly():
                    Solver(model="electrostatic", relativistic=True)):
         with pytest.raises(ValueError, match="Source"):
             Simulation(sim.domain, [species], solver)
-    for kwargs in ({"rate": -1.}, {"rate": np.nan}, {"rate": 1., "vth": .1},
-                   {"rate": 1., "drift": (np.inf, 0., 0.)}, {"rate": jnp.ones(2)}, {"model": "volume"}):
+    for kwargs in ({"rate": -1.}, {"rate": np.nan}, {"rate": 1., "vth": -.1}, {"rate": 1., "vth": np.nan},
+                   {"rate": 1., "vth": (0., np.inf, 0.)}, {"rate": 1., "drift": (np.inf, 0., 0.)},
+                   {"rate": jnp.ones(2)}, {"model": "volume"},
+                   {"rate": 1., "profile": "linear"},
+                   {"rate": 1., "profile": "cosine", "profile_amplitude": 1.01},
+                   {"rate": 1., "profile": "cosine_half", "profile_amplitude": -1.5},
+                   {"rate": 1., "profile": "cosine", "profile_amplitude": np.nan},
+                   {"rate": 1., "profile": "cosine", "profile_amplitude": jnp.ones(2)},
+                   {"rate": 1., "profile_amplitude": 0.2},
+                   {"density": 1., "vth": 1e5, "profile": "cosine", "profile_amplitude": 0.5},
+                   {"density": 1., "vth": 1e5, "profile_amplitude": 0.2}):
         with pytest.raises(ValueError):
             Source(emit=1, **kwargs)
     for count in (1.5, True, False, 0, -1):
@@ -1573,19 +1583,31 @@ def test_volume_capacity_and_unsupported_models_fail_explicitly():
 
 def test_traced_volume_controls_cannot_hide_invalid_rates_or_velocities():
     source = Source(rate=0., emit=1, vth=jnp.zeros(3))
+    cosine_source = Source(rate=0., emit=1, vth=jnp.zeros(3), profile="cosine", profile_amplitude=0.)
     species = Species("neutral", 2, 0., 1., 0., source=source)
     sim = Simulation(Domain(length=1., cells=8, time_step=.1), [species], Solver(model="electrostatic"))
 
     @jax.jit
-    def run(rate, velocity, thermal):
-        changed = source.replace(rate=rate, drift=(velocity, 0., 0.), vth=(thermal, 0., 0.))
+    def run(rate, velocity, thermal, amp):
+        changed = source.replace(rate=rate, drift=(velocity, 0., 0.), vth=(thermal, 0., 0.),
+                                 profile_amplitude=amp)
         return sim.replace(species=(species.replace(source=changed),)).run(1)
 
-    for rate, velocity, thermal in ((-1., 0., 0.), (np.nan, 0., 0.), (0., np.nan, 0.), (0., 0., .1)):
+    @jax.jit
+    def run_cosine(amp):
+        changed = cosine_source.replace(profile_amplitude=amp)
+        return sim.replace(species=(species.replace(source=changed),)).run(1)
+
+    for rate, velocity, thermal, amp in ((-1., 0., 0., 0.), (np.nan, 0., 0., 0.), (0., np.nan, 0., 0.),
+                                         (0., 0., -.1, 0.), (0., 0., np.nan, 0.), (0., 0., 0., .2)):
         with pytest.raises(RuntimeError, match="non-finite"):
-            run(rate, velocity, thermal).validate()
-    idle = run(0., 0., 0.).validate()
+            run(rate, velocity, thermal, amp).validate()
+    for amp in (1.1, -1.1, np.nan, np.inf):
+        with pytest.raises(RuntimeError, match="non-finite"):
+            run_cosine(amp).validate()
+    idle = run(0., 0., 0., 0.).validate()
     np.testing.assert_array_equal(idle.state.wall.birth_budget, np.zeros((1, 6)))
+    assert run_cosine(0.5).validate().state.wall.birth_budget.shape == (1, 6)
 
 
 def test_volume_and_reservoir_supply_keep_independent_budgets_in_one_run():
@@ -1599,3 +1621,180 @@ def test_volume_and_reservoir_supply_keep_independent_budgets_in_one_run():
     np.testing.assert_allclose(out.state.wall.injected[:, 0], [0., .12, 0.], rtol=1e-14, atol=0.)
     assert float(jnp.sum(out.state.w)) == pytest.approx(.32, rel=1e-14)
     assert float(jnp.sum(out.state.wall.arrived)) == 0.
+
+
+def test_volume_inject_default_cold_uniform_unchanged():
+    """Default volume_inject without key keeps exact cold-drift uniform sites bit-for-bit."""
+    source = Source(rate=2.0, drift=(1.5, -0.5, 0.25), emit=8, every=2)
+    n = 12
+    x = jnp.zeros((n, 3))
+    u = jnp.zeros((n, 3))
+    w = jnp.zeros(n)
+    qm = jnp.zeros(n)
+    length, dt, dx = 2.0, 0.05, 0.25
+    x1, u1, w1, qm1, weight, spill = volume_inject(source, (0, n), x, u, w, qm, 3.0, dt, length, dx)
+    live = np.asarray(w1) > 0
+    assert live.sum() == 8
+    assert float(spill) == 0.0
+    assert float(weight) == pytest.approx(2.0 * length * dt * 2 / 8, rel=0, abs=0)
+    expected_x = -length / 2 + (np.arange(8) + 0.5) * length / 8
+    np.testing.assert_array_equal(np.sort(np.asarray(x1[live, 0])), expected_x)
+    np.testing.assert_array_equal(np.asarray(x1[live, 1:]), np.zeros((8, 2)))
+    np.testing.assert_array_equal(np.asarray(u1[live]), np.tile([1.5, -0.5, 0.25], (8, 1)))
+    np.testing.assert_array_equal(np.asarray(qm1[live]), np.full(8, 3.0))
+
+    with pytest.raises(ValueError, match="PRNG key"):
+        volume_inject(source.replace(vth=(1.0, 1.0, 1.0)), (0, n), x, u, w, qm, 3.0, dt, length, dx)
+
+
+def test_volume_inject_thermal_moments_and_step_independence():
+    """Thermal volume births sample drift + (vth / sqrt(2)) * N(0, I) with fresh keys per step and species."""
+    emit = 40000
+    drift = np.array([1.2e5, -0.4e5, 0.7e5])
+    sigma = np.array([3.0e5, 2.0e5, 4.0e5])
+    vth = tuple(np.sqrt(2.0) * sigma)
+    source = Source(rate=1e18, vth=vth, drift=tuple(drift), emit=emit)
+    x = jnp.zeros((emit, 3))
+    u = jnp.zeros((emit, 3))
+    w = jnp.zeros(emit)
+    qm = jnp.zeros(emit)
+    x1, u1, _, _, _, spill = jax.jit(volume_inject, static_argnums=(1,))(
+        source, (0, emit), x, u, w, qm, -1.0, 1e-11, 1e-2, 1e-4, key=random.PRNGKey(7))
+    assert float(spill) == 0.0
+    assert bool(jnp.all(jnp.isfinite(x1))) and bool(jnp.all(jnp.isfinite(u1)))
+    v = np.asarray(u1)
+    # 5 standard errors on mean and sample variance for N = 40000
+    np.testing.assert_allclose((v.mean(axis=0) - drift) / sigma, 0.0, atol=5.0 / np.sqrt(emit), rtol=0)
+    np.testing.assert_allclose(v.var(axis=0), sigma ** 2, rtol=5.0 * np.sqrt(2.0 / emit), atol=0)
+
+    # Multi-step run with two thermal species verifies independent RNG streams and exact energy/momentum ledgers
+    domain = Domain(length=1.0, cells=8, time_step=0.05)
+    sp_a = Species("a", 64, 0.0, 2.0, 0.0, source=Source(rate=2.0, vth=(1.0, 1.0, 1.0), drift=(0.2, 0.0, 0.0), emit=8))
+    sp_b = Species("b", 64, 0.0, 3.0, 0.0, source=Source(rate=2.0, vth=(1.0, 1.0, 1.0), drift=(0.2, 0.0, 0.0), emit=8))
+    out = Simulation(domain, [sp_a, sp_b], Solver(model="electrostatic")).run(3, seed=4).validate()
+    # Check successive pulses of sp_a and paired pulses of sp_a vs sp_b are not identical draws
+    v_step0 = np.asarray(out.v[0, :64])[np.asarray(out.weight[0, :64]) > 0]
+    v_step1_all = np.asarray(out.v[1, :64])[np.asarray(out.weight[1, :64]) > 0]
+    v_b_step0 = np.asarray(out.v[0, 64:])[np.asarray(out.weight[0, 64:]) > 0]
+    assert v_step0.shape == (8, 3) and v_step1_all.shape == (16, 3)
+    assert not np.allclose(np.sort(v_step0[:, 0]), np.sort(v_b_step0[:, 0]))
+    # New particles born on step 1 must differ from step 0 particles
+    step1_new = np.asarray(out.v[1, :64])[(np.asarray(out.weight[1, :64]) > 0) & (np.asarray(out.weight[0, :64]) == 0)]
+    assert step1_new.shape == (8, 3)
+    assert not np.allclose(np.sort(v_step0[:, 0]), np.sort(step1_new[:, 0]))
+    # Exact energy & momentum ledger match (neutral particles -> zero field work, exact conservation)
+    live_a = np.asarray(out.weight[-1, :64]) > 0
+    w_a = np.asarray(out.weight[-1, :64])[live_a]
+    v_a = np.asarray(out.v[-1, :64])[live_a]
+    ke_a = 0.5 * 2.0 * np.sum(w_a * np.sum(v_a ** 2, axis=1))
+    mom_a = 2.0 * np.sum(w_a[:, None] * v_a, axis=0)
+    assert float(out.state.wall.birth_budget[0, 1]) == pytest.approx(ke_a, rel=1e-13, abs=0)
+    np.testing.assert_allclose(np.asarray(out.state.wall.birth_budget[0, 2:5]), mom_a, rtol=1e-13, atol=1e-14)
+    assert float(jnp.max(jnp.abs(energy_balance(out)))) < 1e-12
+
+
+@pytest.mark.parametrize("profile", ["cosine", "cosine_half"])
+@pytest.mark.parametrize("amp", [-1.0, -0.5, 0.0, 0.5, 1.0])
+def test_volume_inject_cosine_profile_histogram_and_moments(profile, amp):
+    """Quiet cosine quantiles match 1 + a*cos(2*pi*x/L) (full) and 1 + a*cos(pi*(x+L/2)/L) (half)."""
+    emit = 4096
+    length = 3.0
+    source = Source(rate=1.0, emit=emit, profile=profile, profile_amplitude=amp)
+    x0 = jnp.zeros((emit, 3))
+    u0 = jnp.zeros((emit, 3))
+    w0 = jnp.zeros(emit)
+    qm0 = jnp.zeros(emit)
+    x1, _, w1, _, _, spill = jax.jit(volume_inject, static_argnums=(1,))(
+        source, (0, emit), x0, u0, w0, qm0, 0.0, 0.1, length, length / 16)
+    assert float(spill) == 0.0
+    xs = np.asarray(x1[:, 0])
+    assert np.all(xs > -length / 2) and np.all(xs < length / 2)
+    assert float(jnp.sum(w1)) == pytest.approx(1.0 * length * 0.1, rel=1e-14)
+
+    # Check bin counts against exact analytic bin integrals
+    nbins = 16
+    edges = np.linspace(-length / 2, length / 2, nbins + 1)
+    counts, _ = np.histogram(xs, bins=edges)
+    u_edges = (edges + length / 2) / length
+    if profile == "cosine":
+        cdf = u_edges - (amp / (2.0 * np.pi)) * np.sin(2.0 * np.pi * u_edges)
+        expected_mean = 0.0
+        expected_x2 = length ** 2 * (1.0 / 12.0 - amp / (2.0 * np.pi ** 2))
+        cos_moment = float(np.mean(np.cos(2.0 * np.pi * xs / length)))
+    else:
+        cdf = u_edges + (amp / np.pi) * np.sin(np.pi * u_edges)
+        expected_mean = -2.0 * amp * length / (np.pi ** 2)
+        expected_x2 = None
+        cos_moment = float(np.mean(np.cos(np.pi * (xs + length / 2) / length)))
+    expected_counts = emit * np.diff(cdf)
+    # Stratified quantiles hit every bin count within +-1 particle
+    assert np.max(np.abs(counts - expected_counts)) <= 1.0
+    assert float(np.mean(xs)) == pytest.approx(expected_mean, abs=1e-3 * length)
+    assert cos_moment == pytest.approx(0.5 * amp, abs=1e-3)
+    if expected_x2 is not None:
+        assert float(np.mean(xs ** 2)) == pytest.approx(expected_x2, abs=1e-3 * length ** 2)
+
+
+@pytest.mark.parametrize("profile", ["cosine", "cosine_half"])
+def test_volume_profile_and_vth_derivatives_match_finite_differences(profile):
+    """AD through profile_amplitude (custom_jvp) and vth (reparameterization) matches central differences."""
+    emit = 16
+    length = 2.0
+    x0 = jnp.zeros((emit, 3))
+    u0 = jnp.zeros((emit, 3))
+    w0 = jnp.zeros(emit)
+    qm0 = jnp.zeros(emit)
+    key = random.PRNGKey(3)
+
+    def objective(amp, vth):
+        src = Source(rate=1.0, vth=(vth, vth, vth), drift=(0.5, -0.2, 0.1), emit=emit,
+                     profile=profile, profile_amplitude=amp)
+        x1, u1, _, _, _, _ = volume_inject(src, (0, emit), x0, u0, w0, qm0, 0.0, 0.1, length, 0.1, key=key)
+        return jnp.mean(x1[:, 0] ** 2 + x1[:, 0] + 0.5 * jnp.sum(u1 ** 2, axis=1))
+
+    amp0, vth0 = 0.4, 1.3
+    d_amp, d_vth = jax.jit(jax.grad(objective, argnums=(0, 1)))(amp0, vth0)
+    eps = 1e-6
+    fd_amp = (float(objective(amp0 + eps, vth0)) - float(objective(amp0 - eps, vth0))) / (2 * eps)
+    fd_vth = (float(objective(amp0, vth0 + eps)) - float(objective(amp0, vth0 - eps))) / (2 * eps)
+    assert float(d_amp) == pytest.approx(fd_amp, rel=1e-7, abs=1e-10)
+    assert float(d_vth) == pytest.approx(fd_vth, rel=1e-7, abs=1e-10)
+
+
+def test_volume_maintained_half_sheath_smoke():
+    """Paired thermal cosine_half volume sources run cleanly in a half-domain sheath under jax.jit."""
+    Te = 1.0
+    n0 = 1e14
+    mass_i = 100.0 * mass_electron
+    sigma_e = np.sqrt(Te * e_charge / mass_electron)
+    sigma_i = np.sqrt(Te * e_charge / mass_i)
+    wpe = np.sqrt(n0 * e_charge ** 2 / (epsilon_0 * mass_electron))
+    lD = sigma_e / wpe
+    length = 12.0 * lD
+    dt = 0.1 / wpe
+    # Choose volumetric rate comparable to ion acoustic loss rate c_s * n0 / L
+    rate = 0.5 * n0 * sigma_i / length
+    capacity = 4000
+    emit = 32
+    domain = Domain(length=length, cells=24, time_step=dt,
+                    particle_bc=("reflective", "absorbing"),
+                    field_bc=("reflective", "absorbing"))
+    src_e = Source(rate=rate, vth=(np.sqrt(2.0) * sigma_e,) * 3, emit=emit, every=2,
+                   profile="cosine_half", profile_amplitude=0.5)
+    src_i = Source(rate=rate, vth=(np.sqrt(2.0) * sigma_i,) * 3, emit=emit, every=2,
+                   profile="cosine_half", profile_amplitude=0.5)
+    elc = Species("electrons", capacity, -1.0, mass_electron, n0, (np.sqrt(2.0) * sigma_e,) * 3,
+                  active=capacity // 4, sampling="low_noise", source=src_e)
+    ion = Species("ions", capacity, 1.0, mass_i, n0, (np.sqrt(2.0) * sigma_i,) * 3,
+                  active=capacity // 4, sampling="low_noise", source=src_i)
+    sim = Simulation(domain, [elc, ion], Solver(model="electrostatic"))
+
+    out = jax.jit(lambda s: s.run(60, seed=0, store_every=20, store_particles=False))(sim).validate()
+    assert float(out.state.wall.overflow) == 0.0
+    assert float(jnp.max(gauss_residual(out))) < 1e-12
+    assert float(jnp.max(charge_balance(out))) < 1e-12
+    # Paired identical cosine_half sites inject zero net charge at birth
+    assert float(jnp.sum(out.state.wall.birth_budget[:, 5])) == pytest.approx(0.0, abs=1e-12)
+    # Wall at x = +L/2 charges negative relative to symmetry plane at x = -L/2
+    phi = np.asarray(potential(out))
+    assert phi[-1, -1] < 0.0
