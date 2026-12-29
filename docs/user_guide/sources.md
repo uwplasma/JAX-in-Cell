@@ -32,8 +32,10 @@ out = Simulation(domain, [electrons, ions], Solver(model="electrostatic")).run(3
 |---|---|---|
 | `density` | reservoir number density $n_{\rm in}$, m$^{-3}$ | `0.0` |
 | `rate` | SI volumetric production rate, m$^{-3}$s$^{-1}$; selects `model="volume"` | `None` |
-| `vth` | thermal speed per component of the reservoir; zero makes a cold beam | `(0.0, 0.0, 0.0)` |
-| `drift` | reservoir drift, or all three prescribed volume-birth velocity components, m/s | `(0.0, 0.0, 0.0)` |
+| `vth` | thermal speed per component, $\sqrt{2 k_B T / m}$ (per-component spread $\sigma = v_{th}/\sqrt{2}$). A scalar sets `(vth, 0, 0)`, so an isotropic 3D Maxwellian takes `(vth, vth, vth)`. Zero makes a cold beam or cold volume births | `(0.0, 0.0, 0.0)` |
+| `drift` | reservoir drift, or mean three-component volume-birth velocity, m/s | `(0.0, 0.0, 0.0)` |
+| `profile` | spatial density profile for volume births: `"uniform"`, `"cosine"` ($1 + a\cos(2\pi x/L)$ on $[-L/2, L/2]$, peaked at $x=0$ for $a>0$), or `"cosine_half"` ($1 + a\cos(\pi(x + L/2)/L)$ on $[-L/2, L/2]$, peaked at $x=-L/2$ for $a>0$). Negative $a$ shifts the peak by half a period | `"uniform"` |
+| `profile_amplitude` | cosine modulation amplitude $a \in [-1, 1]$ for `profile="cosine"` or `"cosine_half"` (positive values peak at $x=0$ or $x=-L/2$, negative values shift by half a period) | `0.0` |
 | `side` | `"left"` or `"right"`, the wall the plasma enters through | `"left"` |
 | `emit` | particles emitted per emission | `0` |
 | `every` | emit once every this many steps, each particle carrying that many steps of flux; keep $v\,k\Delta t$ small against a cell and $\lvert\Omega\rvert k\Delta t$ below about 0.25 | `1` |
@@ -43,12 +45,24 @@ out = Simulation(domain, [electrons, ions], Solver(model="electrostatic")).run(3
 
 ## Prescribed volume births
 
-`Source(rate=R, drift=(vx, vy, vz), emit=N, every=k)` emits at absolute integer
-steps `0, k, 2k, ...`, before the particle step. Every pulse fills `N` dead slots
-at quiet x sites $-L/2+(j+1/2)L/N$, with $y=z=0$, prescribed velocity and weight
-$w=R L k\Delta t/N$. `rate` is finite, nonnegative and scalar; `vth` must be zero.
-The rate-zero pulse is an exact no-op, including when the pool is full. Its rate
-derivative is zero; use positive rates when optimizing the production rate.
+`Source(rate=R, vth=(vx_th, vy_th, vz_th), drift=(vx, vy, vz), emit=N, every=k, profile="uniform", profile_amplitude=0.0)`
+emits at absolute integer steps `0, k, 2k, ...`, before the particle step. Every
+pulse fills `N` dead slots at quiet x sites with $y=z=0$ and equal weight
+$w=R L k\Delta t/N$. With `profile="uniform"`, sites are $-L/2+(j+1/2)L/N$. With
+`profile="cosine"` (symmetric full domain, $1 + a\cos(2\pi x/L)$, peaked at $x=0$
+for $a > 0$) or `profile="cosine_half"` (half domain, $1 + a\cos(\pi(x+L/2)/L)$,
+peaked at the left wall $x=-L/2$ for $a > 0$), sites are placed at the exact
+inverse-CDF quantiles of the cosine profile for $a \in [-1, 1]$ while keeping the
+total pulse weight $R L k\Delta t$ unchanged. Negative `profile_amplitude` shifts
+the peak by half a period (to the walls for `"cosine"`, or to $x=+L/2$ for
+`"cosine_half"`). Each component of `vth` adds an independent Gaussian velocity
+spread of standard deviation $\sigma = v_{th}/\sqrt{2}$ around `drift`, matching
+`Species.vth`. As with `Species`, a bare scalar `vth` sets only the `x` component
+`(vth, 0, 0)`, and an isotropic 3D Maxwellian takes a 3-tuple `(vth, vth, vth)`.
+`rate` and `vth` must be finite and nonnegative, and `profile_amplitude` must lie
+in $[-1, 1]$ (and be zero for `profile="uniform"`). The rate-zero pulse is an
+exact no-op, including when the pool is full. Its rate derivative is zero; use
+positive rates when optimizing the production rate.
 
 This is a left-endpoint pulse quadrature: even a final incomplete cadence receives
 the full $k\Delta t$ pulse. A short run is a prefix of a longer one; refine

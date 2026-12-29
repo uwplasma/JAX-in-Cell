@@ -20,7 +20,7 @@ from ._core import (PARITY, PARK, E_x_from_rho, accelerated, apply_particle_bc, 
                     current_from_continuity, curl_B, curl_E, deposit, gather, gather_xyz, half_step_fields, smooth,
                     landau_lifshitz, orbit_field_average, to_centres, to_faces, wall_faces_E, with_ghosts,
                     wrap_positions)
-from ._sources import check_sources, crossing_flux, inject, sample_crossing, volume_inject
+from ._sources import _volume_inject, check_sources, crossing_flux, inject, sample_crossing
 
 
 def _enable_double_precision(environ):
@@ -959,19 +959,34 @@ class Simulation:
             work = work.replace(prescribed_work=work.prescribed_work.at[i].add(added))
         return work
 
-    def _volume_births(self, st):
+    @property
+    def _has_thermal_volume_source(self):
+        """Whether any volume source has non-zero or traced ``vth`` and therefore needs a PRNG key."""
+        return any(sp.source is not None and sp.source._thermal_volume for sp in self.species)
+
+    def _split_source_keys(self, k_source):
+        """Split a dedicated volume-birth stream off ``k_source`` only when a volume source draws velocities."""
+        if self._has_thermal_volume_source:
+            return random.split(k_source)
+        return k_source, None
+
+    def _volume_births(self, st, key=None):
         """Prescribed pulses at the integer step start, with their Gauss projection work."""
         d, (_, q) = self.domain, self.per_particle
         box = (d.length, d.length_y, d.length_z)
         for i, (sp, block) in enumerate(zip(self.species, self.blocks)):
             if sp.source is None or sp.source.model != "volume":
                 continue
+            k = None
+            if key is not None:
+                key, k = random.split(key)
 
-            def emit(st, i=i, sp=sp, block=block):
+            def emit(st, i=i, sp=sp, block=block, k=k):
                 x = (wrap_positions(st.x - .5 * d.dt * st.u, st.w, box, d.particle_bc, d.dx)
                      if st.x_phase == "half" else st.x)
-                x, u, w, qm, weight, spill = volume_inject(sp.source, block, x, st.u, st.w, st.qm,
-                                                           sp.charge_si / sp.mass, d.dt, d.length, d.dx)
+                x, u, w, qm, weight, velocity, spill = _volume_inject(
+                    sp.source, block, x, st.u, st.w, st.qm,
+                    sp.charge_si / sp.mass, d.dt, d.length, d.dx, key=k)
                 sigma = self._surface_charge(st.wall, x, w)
                 rho = self._smooth(deposit(x[:, 0], q * w, d.grid[0], d.dx, d.cells, d.particle_bc,
                                            self.solver.shape_order))
@@ -979,9 +994,14 @@ class Simulation:
                                   self._electrode_field(st.wall, self._electrode_overlap(sigma, st.wall)))
                 work = .5 * epsilon_0 * d.dx * jnp.sum((Ex - st.E[:, 0]) * (Ex + st.E[:, 0]))
                 total = weight * sp.source.emit
-                velocity = jnp.asarray(sp.source.drift)
-                budget = jnp.r_[total, total * .5 * sp.mass * jnp.sum(velocity ** 2),
-                                total * sp.mass * velocity, work]
+                if not sp.source._thermal_volume:
+                    drift = jnp.asarray(sp.source.drift)
+                    kinetic = total * .5 * sp.mass * jnp.sum(drift ** 2)
+                    momentum = total * sp.mass * drift
+                else:
+                    kinetic = weight * .5 * sp.mass * jnp.sum(velocity ** 2)
+                    momentum = weight * sp.mass * jnp.sum(velocity, axis=0)
+                budget = jnp.r_[total, kinetic, momentum, work]
                 wall = st.wall.replace(birth_budget=st.wall.birth_budget.at[i].add(budget),
                                        overflow=jnp.maximum(st.wall.overflow, spill))
                 if st.x_phase == "half":
@@ -990,9 +1010,14 @@ class Simulation:
                                   E=st.E.at[:, 0].set(Ex), wall=wall)
 
             st = lax.cond((st.steps % sp.source.every == 0) & (sp.source.rate > 0), emit, lambda st: st, st)
+            vth = jnp.asarray(sp.source.vth)
+            amp = jnp.asarray(sp.source.profile_amplitude)
             valid = (jnp.isfinite(sp.source.rate) & (sp.source.rate >= 0)
                      & jnp.all(jnp.isfinite(jnp.asarray(sp.source.drift)))
-                     & jnp.all(jnp.asarray(sp.source.vth) == 0))
+                     & jnp.all(jnp.isfinite(vth) & (vth >= 0))
+                     & jnp.isfinite(amp) & (jnp.abs(amp) <= 1.0))
+            if sp.source.profile == "uniform":
+                valid = valid & (amp == 0.0)
             st = st.replace(E=jnp.where(valid, st.E, jnp.nan))
         return st
 
@@ -1619,7 +1644,8 @@ class Simulation:
         m, q = extra
         key, k_collide, k_wall, k_source = self._split_step_key(st.key)
         if st.wall.birth_budget is not None:
-            st = self._volume_births(st)
+            k_source, k_volume = self._split_source_keys(k_source)
+            st = self._volume_births(st, k_volume)
         work = st.work
         walls = d.particle_bc != (0, 0)
         if walls:
@@ -2085,7 +2111,7 @@ def _only(where, given, allowed):
 
 
 def _fields_of(cls):
-    return tuple(f.name for f in dataclasses.fields(cls))
+    return tuple(f.name for f in dataclasses.fields(cls) if f.init)
 
 
 def load_toml(path):
