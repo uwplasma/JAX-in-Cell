@@ -152,7 +152,7 @@ def _boundary_codes(value, name):
     return tuple(int(c) for c in codes)
 
 
-@pytree_dataclass(static=("side", "emit", "model", "every", "profile"))
+@pytree_dataclass(static=("side", "emit", "model", "every", "profile", "_thermal_volume"))
 class Source:
     """A reservoir through one wall, or prescribed volume production when ``rate``
     is supplied. The reservoir supplies a flux independently of what leaves.
@@ -168,10 +168,12 @@ class Source:
         density: Reservoir number density :math:`n_{\\rm in}`, :math:`\\mathrm{m^{-3}}`.
         vth: Thermal speed per component, :math:`\\sqrt{2k_BT/m}`, m/s, given as
             :class:`Species` takes it (each component has standard deviation
-            :math:`\\sigma = v_{th}/\\sqrt{2}`). For a wall reservoir, the normal component
-            sets the crossing distribution and the two tangential ones are drawn from
-            their own Maxwellians, with zero making a cold beam. For a volume source,
-            every component adds an independent Gaussian spread around ``drift``.
+            :math:`\\sigma = v_{th}/\\sqrt{2}`). A bare scalar sets only the ``x`` component
+            ``(vth, 0, 0)``, so an isotropic 3D Maxwellian takes a 3-tuple
+            ``(vth, vth, vth)``. For a wall reservoir, the normal component sets the
+            crossing distribution and the two tangential ones are drawn from their own
+            Maxwellians, with zero making a cold beam. For a volume source, every component
+            adds an independent Gaussian spread around ``drift``.
         drift: Drift velocity of the reservoir, m/s. The tangential components ride along
             unchanged; the normal one is the drift of the reservoir towards or away from
             the plane, and its **sign** is physical -- a reservoir drifting away still sends
@@ -224,13 +226,15 @@ class Source:
             per unit area. ``density``, ``side`` and the reservoir distributions do not apply.
         profile: Spatial density profile for ``model='volume'``: ``"uniform"`` (default,
             constant density on :math:`[-L/2, L/2]`), ``"cosine"`` (full-domain symmetric
-            profile :math:`1 + a\\cos(2\\pi x / L)` peaked at :math:`x = 0`), or
-            ``"cosine_half"`` (half-domain profile :math:`1 + a\\cos(\\pi (x + L/2) / L)`
-            peaked at the left symmetry plane :math:`x = -L/2` and lowest at
-            :math:`x = +L/2`). Static, since it selects the quantile branch.
+            profile :math:`1 + a\\cos(2\\pi x / L)`, peaked at :math:`x = 0` for
+            :math:`a > 0`), or ``"cosine_half"`` (half-domain profile
+            :math:`1 + a\\cos(\\pi (x + L/2) / L)`, peaked at the left wall :math:`x = -L/2`
+            and lowest at :math:`x = +L/2` for :math:`a > 0`). Negative :math:`a` shifts the
+            peak by half a period. Static, since it selects the quantile branch.
         profile_amplitude: Cosine modulation amplitude :math:`a \\in [-1, 1]` for
-            ``profile="cosine"`` or ``"cosine_half"``. Must be zero for
-            ``profile="uniform"``.
+            ``profile="cosine"`` or ``"cosine_half"``. Positive values peak at :math:`x = 0`
+            (``"cosine"``) or :math:`x = -L/2` (``"cosine_half"``), and negative values shift
+            the peak by half a period. Must be zero for ``profile="uniform"``.
     """
     density: float = 0.0
     vth: tuple = (0.0, 0.0, 0.0)
@@ -244,6 +248,7 @@ class Source:
     rate: object = None
     profile: str = "uniform"
     profile_amplitude: float = 0.0
+    _thermal_volume: bool = dataclasses.field(default=False, init=False, repr=False)
 
     def __post_init__(self):
         if _template(self):
@@ -303,6 +308,8 @@ class Source:
             _require(self.profile != "uniform" or not _plain(self.profile_amplitude)
                      or self.profile_amplitude == 0.0,
                      "profile_amplitude requires profile='cosine' or 'cosine_half'")
+            object.__setattr__(self, "_thermal_volume",
+                               not all(_plain(u) and u == 0 for u in self.vth))
         else:
             _require(self.profile == "uniform"
                      and (not _plain(self.profile_amplitude) or self.profile_amplitude == 0.0),

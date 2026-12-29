@@ -14,7 +14,8 @@ from jaxincell import (Domain, Impacts, Simulation, Solver, Source, Species, boh
                        epsilon_0, gauss_residual, mass_electron, potential, elementary_charge as e_charge,
                        speed_of_light as c)
 from jaxincell._core import apply_particle_bc, boris, deposit
-from jaxincell._sources import _flux_cdf, _flux_quantile, crossing_flux, inject, sample_crossing, volume_inject
+from jaxincell._sources import (_flux_cdf, _flux_quantile, _volume_positions, crossing_flux, inject,
+                                sample_crossing, volume_inject)
 from jaxincell.sheath import densities, floating_potential, hobbs_wesson, source_density
 
 SIGMA = np.sqrt(1.0 * e_charge / mass_electron)          # electron spread at T_e = 1 eV
@@ -1643,6 +1644,11 @@ def test_volume_inject_default_cold_uniform_unchanged():
     np.testing.assert_array_equal(np.asarray(u1[live]), np.tile([1.5, -0.5, 0.25], (8, 1)))
     np.testing.assert_array_equal(np.asarray(qm1[live]), np.full(8, 3.0))
 
+    x2, u2, w2, qm2, weight2, spill2 = volume_inject(
+        source, (0, n), x, u, w, qm, 3.0, dt, length, dx, key=random.PRNGKey(0))
+    for a, b in ((x1, x2), (u1, u2), (w1, w2), (qm1, qm2), (weight, weight2), (spill, spill2)):
+        np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+
     with pytest.raises(ValueError, match="PRNG key"):
         volume_inject(source.replace(vth=(1.0, 1.0, 1.0)), (0, n), x, u, w, qm, 3.0, dt, length, dx)
 
@@ -1798,3 +1804,72 @@ def test_volume_maintained_half_sheath_smoke():
     # Wall at x = +L/2 charges negative relative to symmetry plane at x = -L/2
     phi = np.asarray(potential(out))
     assert phi[-1, -1] < 0.0
+
+
+@pytest.mark.parametrize("x64", [True, False])
+@pytest.mark.parametrize("emit", [1, 3])
+def test_volume_cosine_midpoint_exact_at_and_near_minus_one(x64, emit):
+    """Full-cosine odd-emit midpoint stays exactly at x = 0 with dx/da = 0 at and near a = -1."""
+    mid = emit // 2
+    with jax.enable_x64(x64):
+        dtype = jnp.float64 if x64 else jnp.float32
+        base = Source(rate=1.0, emit=emit, profile="cosine", profile_amplitude=0.0)
+        length = jnp.asarray(1.0, dtype=dtype)
+
+        @jax.jit
+        def mid_pos(a):
+            return _volume_positions(base.replace(profile_amplitude=a), length)[mid]
+
+        val_and_grad = jax.jit(jax.value_and_grad(mid_pos))
+        amps = (-1.0, -1.0 + 1e-12, -1.0 + 1e-6, 0.0, 0.5) if x64 else (-1.0, -1.0 + 1e-5, 0.0, 0.5)
+        for amp in amps:
+            val, grad = val_and_grad(jnp.asarray(amp, dtype=dtype))
+            assert float(val) == 0.0
+            assert float(grad) == 0.0
+
+        if emit == 3:
+            sites = jax.jit(lambda a: _volume_positions(base.replace(profile_amplitude=a), length))(
+                jnp.asarray(-1.0, dtype=dtype))
+            assert float(sites[1]) == 0.0
+            assert float(sites[0]) == pytest.approx(-float(sites[2]), rel=1e-6 if not x64 else 1e-14, abs=0)
+
+
+@pytest.mark.parametrize("partitionable", [True, False])
+def test_volume_legacy_four_key_rng_streams_and_cold_budget_preserved(partitionable):
+    """Cold volume runs keep exact 4-key step splits and legacy cold birth_budget rounding."""
+    with jax.threefry_partitionable(partitionable):
+        key0 = random.PRNGKey(11)
+        expected_split = random.split(key0, 4)
+        actual_split = Simulation._split_step_key(key0)
+        assert len(actual_split) == 4
+        for a, b in zip(actual_split, expected_split):
+            np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+
+        domain = Domain(length=1.0, cells=8, time_step=0.05,
+                        particle_bc="absorbing", field_bc=("open", "absorbing"))
+        drift = (0.3, -0.7, 0.11)
+        mass = 1.7
+        cold_vol = Species("cold_vol", 16, 0.0, mass, 0.0,
+                           source=Source(rate=2.3, drift=drift, emit=3, every=2))
+        reservoir = Species("reservoir", 32, 0.0, 1.0, 0.0,
+                            source=Source(density=3.0, vth=(0.5, 0.5, 0.5), emit=4))
+        sim_pair = Simulation(domain, [cold_vol, reservoir], Solver(model="electrostatic"))
+        sim_res = Simulation(domain, [cold_vol.replace(source=None), reservoir], Solver(model="electrostatic"))
+        init_pair, _ = sim_pair.initial_state(random.PRNGKey(5))
+        out_pair = sim_pair.run(4, seed=5).validate()
+        out_res = sim_res.run(4, seed=5).validate()
+        # Adding a cold volume source must not perturb the reservoir's RNG draws or final step key
+        expected_key = init_pair.key
+        for _ in range(4):
+            expected_key = random.split(expected_key, 4)[0]
+        np.testing.assert_array_equal(np.asarray(out_pair.state.key), np.asarray(expected_key))
+        np.testing.assert_array_equal(np.asarray(out_pair.state.key), np.asarray(out_res.state.key))
+        np.testing.assert_array_equal(np.asarray(out_pair.v[:, 16:]), np.asarray(out_res.v[:, 16:]))
+
+        # Cold birth_budget matches legacy total * (0.5 * mass * sum(drift**2)) rounding bit-for-bit
+        weight = jnp.asarray(2.3 * 1.0 * 0.05 * 2 / 3)
+        total = weight * 3
+        dvec = jnp.asarray(drift)
+        one_pulse = jnp.r_[total, total * .5 * mass * jnp.sum(dvec ** 2), total * mass * dvec, 0.0]
+        expected_budget = jnp.zeros(6) + one_pulse + one_pulse
+        np.testing.assert_array_equal(np.asarray(out_pair.state.wall.birth_budget[0]), np.asarray(expected_budget))

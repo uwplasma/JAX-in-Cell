@@ -42,7 +42,6 @@ import functools
 import jax
 import jax.numpy as jnp
 from jax import lax, random
-from ._config import _plain
 from ._core import PARK
 
 __all__ = ["crossing_flux", "sample_crossing", "inject", "volume_inject", "check_sources"]
@@ -286,7 +285,12 @@ def _cosine_quantile(q, amplitude, wavenumber, sign):
         return (jnp.where(low, mid, lo), jnp.where(low, hi, mid)), None
 
     (lo, hi), _ = lax.scan(halve, (lo, hi), None, length=_BISECTIONS)
-    return 0.5 * (lo + hi)
+    u = 0.5 * (lo + hi)
+    if sign < 0:
+        # Full-domain cosine has F(0.5, a) = 0.5 identically for every a in [-1, 1],
+        # including the triple-root inflection at a = -1 where bisection loses digits.
+        u = jnp.where(q == 0.5, 0.5, u)
+    return u
 
 
 @_cosine_quantile.defjvp
@@ -296,6 +300,8 @@ def _cosine_quantile_jvp(wavenumber, sign, primals, tangents):
     u = _cosine_quantile(q, amplitude, wavenumber, sign)
     density = 1.0 + sign * amplitude * jnp.cos(wavenumber * u)
     f_a = (sign / wavenumber) * jnp.sin(wavenumber * u)
+    if sign < 0:
+        f_a = jnp.where(q == 0.5, 0.0, f_a)
     safe = jnp.where(density > 0.0, density, 1.0)
     return u, jnp.where(density > 0.0, (dq - f_a * da) / safe, 0.0)
 
@@ -322,14 +328,11 @@ def _volume_inject(source, block, x, u, w, qm, charge_over_mass, dt, length, dx,
     position = jnp.zeros((source.emit, 3)).at[:, 0].set(
         jnp.where(weight > 0, sites, -length / 2 - PARK * dx))
     drift = jnp.asarray(source.drift)
-    if key is None:
-        if any(_plain(v) and v != 0 for v in source.vth):
-            raise ValueError("volume_inject needs a PRNG key when vth is non-zero")
-        cold = jnp.all(jnp.asarray(source.vth) == 0)
-        velocity = jnp.where(cold, jnp.broadcast_to(drift, position.shape), jnp.nan)
-    elif all(_plain(v) and v == 0 for v in source.vth):
+    if not source._thermal_volume:
         velocity = jnp.broadcast_to(drift, position.shape)
     else:
+        if key is None:
+            raise ValueError("volume_inject needs a PRNG key when vth is non-zero")
         velocity = drift + source.sigma * random.normal(key, position.shape)
     emitted_u = jnp.where(weight > 0, velocity, 0.0)
     return (x.at[slots].set(position), u.at[slots].set(emitted_u),
