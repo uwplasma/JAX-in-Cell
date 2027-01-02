@@ -13,7 +13,7 @@ of all populations and `G` for `number_grid_points`.
 | `velocities` | `(S, N, 3)` | m/s | particle velocities at $t^n$ |
 | `electric_field` | `(S, G, 3)` | V/m | cell faces $x_{i+1/2}$, all three components |
 | `magnetic_field` | `(S, G, 3)` | T | cell centres $x_i$ |
-| `current_density` | `(S, G, 3)` | A/m² | $J_x$ at cell faces, $J_y$, $J_z$ at cell centres |
+| `current_density` | `(S, G, 3)` | A/m² | cell faces $x_{i+1/2}$, all three components |
 | `charge_density` | `(S, G)` | C/m³ | cell centres |
 | `time_array` | `(S,)` | s | `linspace(0, S dt, S)` |
 
