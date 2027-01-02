@@ -4,19 +4,20 @@
 
 The box $[-L/2, L/2]$ is divided into $N_x$ cells of size $\Delta x = L/N_x$ with
 centres $x_i = -L/2 + (i + \tfrac12)\Delta x$. Quantities live on two interleaved sets
-of points, following the Yee arrangement {cite}`yee1966`:
+of points in both the explicit and implicit schemes, following the Yee arrangement
+{cite}`yee1966`.
 
-* cell centres $x_i$: the magnetic field $\mathbf B$, the transverse currents $J_y$,
-  $J_z$, and the charge density stored in the output;
-* cell faces $x_{i+1/2}$: the electric field $\mathbf E$, the longitudinal current
-  $J_x$, and the charge density used by the electrostatic field solver.
+* Cell centres $x_i$ carry the magnetic field $\mathbf B$ and the charge density $\rho$.
+* Cell faces $x_{i+1/2}$ carry the electric field $\mathbf E$ and all three components
+  of the current density $\mathbf J$.
 
 ```{figure} ../_static/figures/staggered_grid.png
 :width: 100%
 :alt: Staggered grid with cell centres and cell faces
 
-Staggered grid. All output arrays have $N_x$ entries; entry $i$ of a face-centred
-quantity refers to $x_{i+1/2}$.
+Entry $i$ of a face-centred array refers to $x_{i+1/2}$. The face label for
+$\rho$ in this schematic is outdated. The electrostatic solvers take
+cell-centred $\rho$ and the update places the resulting $E_x$ on faces.
 ```
 
 With this arrangement the two curls become centred differences of second order:
@@ -87,7 +88,7 @@ grid force conserves momentum {cite}`birdsall1991`.
 
 ## Charge deposit
 
-The charge density on a given set of points ($x_i$ or $x_{i+1/2}$) is
+The charge density at the cell centres $x_i$ is
 
 ```{math}
 \rho_i = \sum_p q_p\,S_2\!\left(\frac{x_p - x_i}{\Delta x}\right),

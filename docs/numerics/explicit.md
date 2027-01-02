@@ -127,8 +127,20 @@ is needed in the electromagnetic mode; the electrostatic mode `field_solver = 1`
 recomputes $E_x$ from $\rho$ anyway, which also removes any error that the boundary
 treatment introduces.
 
-The transverse currents are deposited directly, $J_{y,i} = \sum_p q_p v_{y,p}^n S_2(x_i - x_p^n)$,
-at the integer-time position.
+The transverse currents use the integer-time positions and velocities on each
+side of the push. For $a=y,z$ the face deposit at $t^n$ is
+
+```{math}
+J_{a,i+1/2}^n = \sum_p q_p v_{a,p}^n
+S_2\!\left(\frac{x_p^n - x_{i+1/2}}{\Delta x}\right).
+```
+
+The deposit uses the same field boundary conditions as the electric gather.
+Weights on ghost faces wrap, reflect or vanish according to the ghost values
+used in the gather. For a common set of particle positions this gives the
+spatial identity $\Delta x\sum_i E_{a,i+1/2} J_{a,i+1/2} = \sum_p q_p v_{a,p} E_a(x_p)$
+before filtering, with $E_a$ the self-consistent field. The time staggering
+and any filtering still affect the energy balance over a step.
 
 ## Time step and cost
 

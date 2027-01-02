@@ -11,33 +11,31 @@ def get_S2_weights_and_indices_periodic_CN(x, dx, grid_start, grid_size):
     Calculates weights and indices for Quadratic Spline (S2).
     Applies Periodic Wrapping to indices immediately.
     """
-    # 1. Normalize position
+    indices, weights = _s2_stencil(x, dx, grid_start)
+    return indices % grid_size, weights
+
+
+def _s2_stencil(x, dx, grid_start):
+    """Indices before applying boundary conditions, and dimensionless weights."""
     x_norm = (x - grid_start) / dx
-    
-    # 2. Nearest node index k
     k = jnp.round(x_norm).astype(int)
-    
-    # 3. Raw Indices [k-1, k, k+1]
-    # We apply modulo (%) here to handle wrapping automatically.
-    # e.g., if k=0, k-1=-1, which wraps to grid_size-1.
-    indices = jnp.array([k - 1, k, k + 1]) % grid_size
-    
-    # 4. Distance d from node k
-    d = x_norm - k  # d in [-0.5, 0.5]
-    
-    # 5. Continuous S2 Weights
-    # Center (at k):
-    w_cen = 0.75 - d**2
-    
-    # Left (at k-1): Distance is (1 + d)
-    w_left = 0.5 * (0.5 - d)**2
-    
-    # Right (at k+1): Distance is (1 - d)
-    w_right = 0.5 * (0.5 + d)**2
-    
-    weights = jnp.array([w_left, w_cen, w_right])
-    
+    indices = jnp.array([k - 1, k, k + 1])
+    d = x_norm - k  # Distance from the nearest node in units of dx.
+    weights = jnp.array([0.5 * (0.5 - d)**2, 0.75 - d**2, 0.5 * (0.5 + d)**2])
     return indices, weights
+
+
+def _transverse_stencil(x, dx, grid, field_BC_left, field_BC_right):
+    """Transpose the electric gather, including its two left and one right ghosts."""
+    idx, weights = _s2_stencil(x, dx, grid[0] + dx / 2)
+    size = grid.shape[0]
+    # Match field_2_ghost_cells. Periodic indices wrap, reflected indices
+    # -2, -1 and size map to 1, 0 and size-1, and zero ghosts do no work.
+    bc = jnp.where(idx < 0, field_BC_left, jnp.where(idx >= size, field_BC_right, 0))
+    reflected = jnp.where(idx < 0, -1 - idx, 2 * size - 1 - idx)
+    idx = jnp.where(bc == 1, reflected, idx) % size
+    return idx, jnp.where(bc == 2, 0., weights)
+
 
 @jit
 def charge_density_BCs(particle_BC_left, particle_BC_right, position, dx, grid, charge):
@@ -180,7 +178,12 @@ def current_density(xs_nminushalf, xs_n, xs_nplushalf,
                     filter_passes=5, filter_alpha=0.5, filter_strides=(1, 2, 4),
                     field_BC_left=0, field_BC_right=0):
     """
-    Computes the current density `j` on the grid from particle motion.
+    Deposit current on the electric field faces, at ``grid + dx / 2``.
+
+    The longitudinal deposit enforces charge continuity with the particle
+    boundaries. The transverse deposit uses the electric gather's field
+    boundaries so that the transverse work agrees at the same positions
+    before filtering.
 
     Args:
         xs_nminushalf (array): Particle positions at the half timestep before the current one, shape (N, 1).
@@ -190,15 +193,15 @@ def current_density(xs_nminushalf, xs_n, xs_nplushalf,
         qs (array): Particle charges, shape (N, 1).
         dx (float): The grid spacing.
         dt (float): The time step size.
-        grid (array): The grid points.
-        grid_start (float): The starting position of the grid.
+        grid (array): The cell centres.
+        grid_start (float): The left edge of the first grid cell.
         particle_BC_left (int): Left particle boundary condition type (0: periodic, 1: reflective, 2: absorbing).
         particle_BC_right (int): Right particle boundary condition type (0: periodic, 1: reflective, 2: absorbing).
         filter_passes (int): Number of digital filter passes to apply (default: 5). Internally capped at 17.
         filter_alpha (float): Filter strength parameter (default: 0.5). Controls the weight of the center point in the 3-point filter.
         filter_strides (tuple): Tuple of stride values for multi-scale filtering (default: (1, 2, 4)).
-        field_BC_left (int): Left boundary condition for filtering (default: 0: periodic, 1: reflective, 2: absorbing).
-        field_BC_right (int): Right boundary condition for filtering (default: 0: periodic, 1: reflective, 2: absorbing).
+        field_BC_left (int): Left field boundary for transverse deposition and filtering (0 periodic, 1 reflective, 2 absorbing).
+        field_BC_right (int): Right field boundary for transverse deposition and filtering (same codes as the left).
     Returns:
         array: Current density on the grid, shape (G, 3), where G is the number of grid points.
     """
@@ -216,12 +219,9 @@ def current_density(xs_nminushalf, xs_n, xs_nplushalf,
         diff_chargedens_1particle_short = (rho_plus - rho_minus) / dt
         j_x = jnp.cumsum(-diff_chargedens_1particle_short * dx)
 
-        # Compute y- and z-components of the current density
-        x_n = xs_n[i, 0]
-        idx_yz, chargedens = _charge_density_on_window(x_n, q, dx, grid, jnp.floor((x_n - grid_start) / dx).astype(int),
-                                                       particle_BC_left, particle_BC_right)
-
-        return idx_x, j_x, idx_yz, chargedens * vs_n[i, 1], chargedens * vs_n[i, 2]
+        idx_yz, weights = _transverse_stencil(xs_n[i, 0], dx, grid, field_BC_left, field_BC_right)
+        weighted_charge = weights * (q / dx)
+        return idx_x, j_x, idx_yz, weighted_charge * vs_n[i, 1], weighted_charge * vs_n[i, 2]
 
     idx_x, j_x, idx_yz, j_y, j_z = vmap(compute_current)(jnp.arange(len(xs_nminushalf)))
     zeros = jnp.zeros(grid.shape[0], dtype=j_x.dtype)

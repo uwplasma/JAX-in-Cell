@@ -10,10 +10,12 @@
 import pytest
 import numpy as np
 import jax.numpy as jnp
+from jax import vmap
 from numpy.testing import assert_allclose
 
 from jaxincell._filters import filter_scalar_field, filter_vector_field
 from jaxincell._boundary_conditions import set_BC_single_particle_positions
+from jaxincell._particles import fields_to_particles_grid
 from jaxincell._sources import (
     calculate_charge_density,
     charge_density_BCs,
@@ -226,13 +228,13 @@ def test_current_density_continuity_and_transverse_components():
 
     Cases covered:
     - x-current from staggered particle positions is consistent with charge-density change over dt.
-    - y and z current components equal deposited charge density times particle velocity.
+    - y and z components use the S2 shape on the electric faces.
     - filtering and nonperiodic boundary conditions are applied to the vector current field.
     """
     dx = 1.0
     dt = 0.2
-    grid_start = 0.0
     grid = jnp.arange(8.0)
+    grid_start = grid[0] - dx / 2
     xs_nminushalf = jnp.array([[3.0]])
     xs_n = jnp.array([[3.1]])
     xs_nplushalf = jnp.array([[3.2]])
@@ -278,7 +280,7 @@ def test_current_density_continuity_and_transverse_components():
     discrete_divergence = (unfiltered[:, 0] - jnp.roll(unfiltered[:, 0], 1)) / dx
     assert_allclose(charge_change + discrete_divergence, jnp.zeros_like(grid), atol=1e-12)
 
-    rho_n = single_particle_charge_density(xs_n[0, 0], qs[0, 0], dx, grid, 0, 0)
+    rho_n = single_particle_charge_density(xs_n[0, 0], qs[0, 0], dx, grid + dx / 2, 0, 0)
     assert_allclose(unfiltered[:, 1], rho_n * vs_n[0, 1])
     assert_allclose(unfiltered[:, 2], rho_n * vs_n[0, 2])
     assert unfiltered.shape == (len(grid), 3)
@@ -328,6 +330,49 @@ def test_current_density_continuity_and_transverse_components():
         bc_right=1,
     )
     assert_allclose(filtered, expected_filtered)
+
+
+def test_transverse_current_preserves_phase_on_periodic_faces():
+    # One particle per face with a transverse Fourier mode. The exact S2
+    # response is a real multiplier from the weights (1/8, 3/4, 1/8).
+    size, dx = 16, 0.25
+    grid = (jnp.arange(size) + 0.5 - size / 2) * dx
+    x = (grid + dx / 2)[:, None]
+    kdx = 2 * jnp.pi * 3 / size
+    phase = kdx * jnp.arange(size)
+    v = jnp.stack([jnp.zeros(size), jnp.cos(phase), jnp.sin(phase)], axis=1)
+    q = jnp.full_like(x, dx)
+    current = current_density(x, x, x, v, q, dx, 0.1, grid, grid[0] - dx / 2, 0, 0,
+                              filter_passes=0)
+    assert_allclose(current, (0.75 + 0.25 * jnp.cos(kdx)) * v, atol=1e-13, rtol=0)
+
+
+@pytest.mark.parametrize("left,right", [(0, 0), (1, 1), (2, 2), (1, 2), (2, 1)])
+def test_transverse_current_is_adjoint_to_electric_gather(left, right):
+    # Include exact walls and both ghost layers of the left face stencil.
+    size, dx = 8, 0.25
+    grid = (jnp.arange(size) + 0.5 - size / 2) * dx
+    x_coords = jnp.array([-1., -.98, -.86, -.23, .16, .95, 1.])
+    x = jnp.zeros((len(x_coords), 3)).at[:, 0].set(x_coords)
+    rng = np.random.default_rng(489)
+    q = jnp.asarray(rng.normal(size=(len(x), 1)))
+    v = jnp.asarray(rng.normal(size=(len(x), 3)))
+    field = jnp.asarray(rng.normal(size=(size, 3)))
+    current = current_density(x, x, x, v, q, dx, 0.1, grid, grid[0] - dx / 2, 1, 1,
+                              filter_passes=0, field_BC_left=left, field_BC_right=right)
+
+    def gather(position):
+        return fields_to_particles_grid(
+            position, field, jnp.zeros((size + 3, 3)), {"x": dx}, {"x": grid},
+            0.5, ("x",), left, right,
+        )[0]
+
+    grid_work = dx * jnp.sum(field[:, 1:] * current[:, 1:], axis=0)
+    particle_work = jnp.sum(q * v[:, 1:] * vmap(gather)(x)[:, 1:], axis=0)
+    assert_allclose(grid_work, particle_work, atol=1e-13, rtol=0)
+    if left != 2 and right != 2:
+        assert_allclose(dx * current[:, 1:].sum(axis=0), (q * v[:, 1:]).sum(axis=0),
+                        atol=1e-13, rtol=0)
 
 
 def test_current_density_periodic_CN_accumulates_wrapped_particles():
